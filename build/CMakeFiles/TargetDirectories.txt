@@ -1,0 +1,6 @@
+D:/code/zmq_test/build/CMakeFiles/zmq_common.dir
+D:/code/zmq_test/build/CMakeFiles/learn.dir
+D:/code/zmq_test/build/CMakeFiles/publisher.dir
+D:/code/zmq_test/build/CMakeFiles/subscriber.dir
+D:/code/zmq_test/build/CMakeFiles/edit_cache.dir
+D:/code/zmq_test/build/CMakeFiles/rebuild_cache.dir

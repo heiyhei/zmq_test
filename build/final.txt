@@ -1,0 +1,439 @@
+
+╔══════════════════════════════════════════════════════════╗
+║          ZMQ Pub/Sub 完整学习教程                        ║
+║  阅读每个课题的源文件注释，理解每一步的原理               ║
+╚══════════════════════════════════════════════════════════╝
+
+╔══════════════════════════════════════════════════════════╗
+║  Lesson  1: Context and Sockets                               ║
+╚══════════════════════════════════════════════════════════╝
+  ZMQ 不是裸 socket 的封装，而是完整的异步消息框架。
+  理解 Context → Socket 的两层结构是学习一切的起点。
+
+  [1] zmq_ctx_new() — 创建上下文
+      → ctx 已创建，后台 I/O 线程已启动
+      → 默认 I/O 线程数: 1（高吞吐场景可调大，inproc 通信不占用 I/O 线程）
+      → ctx 已销毁，所有后台资源释放
+  [2] ZMQ_PUB socket — 发布者
+      ✓ PASS  PUB socket 调用 zmq_recv() 应失败  (errno=129 (Not supported))
+      → PUB socket 是单向的——只允许发送。
+        ZMQ 在 socket 类型层面强制了通信契约，
+        尝试越界操作会立即报 ENOTSUP。
+  [3] ZMQ_SUB socket — 订阅者，演示忘记订阅的后果
+      ✓ PASS  未订阅时收不到任何消息（n == -1）  (recv 返回 EAGAIN（无消息）)
+      → SUB socket 的初始状态是「拒绝一切消息」。
+        必须显式调用 zmq_setsockopt(sub, ZMQ_SUBSCRIBE, prefix, len)
+        才能打开接收开关。用空字符串 "" 订阅所有消息。
+  [4] 完整的正确用法：创建→绑定→订阅→收发→清理
+      ✓ PASS  发送并接收一条消息  (收到: "hello zmq")
+      → 清理顺序：zmq_close(每个socket) → zmq_ctx_destroy(ctx)。
+        如果有 socket 还开着，zmq_ctx_destroy() 会一直阻塞等待。
+
+  ★ 一个进程一个 ctx；socket 有类型约束；SUB 必须先订阅。
+
+  ─────────────────────────────────────────────────────
+
+╔══════════════════════════════════════════════════════════╗
+║  Lesson 2 : Bind and Connect                                  ║
+╚══════════════════════════════════════════════════════════╝
+  bind/connect 决定的是「谁是稳定端点」，
+  与消息流方向无关。ZMQ 还支持多种传输协议。
+
+  [1] 模式 A：PUB bind ← SUB connect
+      ✓ PASS  PUB bind tcp://127.0.0.1:15601
+      → zmq_connect() 立即返回，TCP 握手在后台异步完成。
+        连接未就绪时发送的消息会丢失（见 Lesson 04）。
+      ✓ PASS  SUB 收到 PUB 发送的消息
+  [2] 模式 B：SUB bind ← PUB connect（日志聚合场景）
+      ✗ FAIL  反向模式：SUB 收到消息
+      → 反向模式下，SUB 是稳定的聚合点，
+        PUB 可以随时 connect/disconnect 而不影响 SUB 的地址。
+  [3] inproc:// — 进程内传输，同一个 context，最低延迟
+      → inproc 单程延迟约 21 us（含打印开销）。
+        inproc 不走网络栈，消息直接在线程间交换，通常 < 5 us。
+  [4] 一个 bind 端点，接受多个 connect
+      ✓ PASS  3 个 SUB 都收到了同一条消息  (3/3 received)
+      → PUB 自动向所有已连接的 SUB 广播。
+        添加或移除订阅者不需要修改发布者代码。
+  [5] 一个 SUB connect 两个不同的 PUB
+      ✓ PASS  SUB 从两个 PUB 各收到 1 条消息  (2 条)
+      → 一个 SUB 连多个 PUB 就是「扇入（fan-in）」模式，
+        Lesson 06 会专门讲解。
+
+  ★ bind=稳定端点，connect=动态端点；PUB 通常 bind；
+  inproc最快、tcp最通用；一对多、多对一都支持。
+
+  ─────────────────────────────────────────────────────
+
+╔══════════════════════════════════════════════════════════╗
+║  Lesson 3 : Subscription and Topic Filtering                  ║
+╚══════════════════════════════════════════════════════════╝
+  订阅基于「消息前缀」匹配；空订阅接收一切；
+  多个订阅是 OR 关系；过滤在 PUB 端执行（ZMQ 4+）。
+
+  [1] 订阅 ""（空字符串）= 接收所有消息
+      ✓ PASS  3 条不同主题的消息全部收到  (3 条)
+      → 空订阅是最宽泛的，不推荐在高吞吐场景使用——
+        所有消息都要传输和处理，即使大部分用不上。
+  [2] 前缀过滤：订阅 "TRADE" 只收以 "TRADE" 开头的消息
+      ✓ PASS  只收到 3 条 TRADE 消息（另外 3 条被过滤）  (3 条)
+      收到的消息：
+        "TRADE.AAPL"
+        "TRADE.GOOG"
+        "TRADEABLE"
+      → 前缀匹配是字节级比较，区分大小写。
+        "TRADEABLE" 也匹配，因为 "TRADE" 是它的前缀。
+        如果要区分 "TRADE" 和 "TRADEABLE"，可以用分隔符，
+        例如订阅 "TRADE." 而不是 "TRADE"。
+  [3] 多个订阅是 OR 关系：消息匹配任一订阅即可投递
+      ✓ PASS  收到 3 条（TRADE + QUOTE），NEWS 被过滤  (3 条)
+      → 每次调用 ZMQ_SUBSCRIBE 都会增加一个订阅，
+        它们之间是 OR 关系：满足任一即投递。
+  [4] ZMQ_UNSUBSCRIBE — 运行时动态取消订阅
+      ✓ PASS  取消 QUOTE 后，只收到 TRADE 消息  (取消前: 2 条，取消后: 1 条)
+      → ZMQ_UNSUBSCRIBE 通知 PUB 停止转发该前缀。
+        取消操作有一个很小的传播延迟（如上面的 sleep 5ms），
+        在极端高频场景下取消后可能还收到少量「漏网之鱼」。
+  [5] 不同 SUB 订阅不同主题，各自独立过滤
+      ✓ PASS  TRADE  订阅者收到 2 条  (2条)
+      ✓ PASS  QUOTE  订阅者收到 1 条  (1条)
+      ✓ PASS  全量   订阅者收到 4 条  (4条)
+      → PUB 为每个 SUB 维护独立的订阅表，精准路由。
+        三个 SUB 同时连接，同一条消息 PUB 各发一份副本。
+
+  ★ 前缀匹配、区分大小写；""=万能；多订阅是OR；
+  过滤在PUB端执行，高吞吐场景用精确前缀节省带宽。
+
+  ─────────────────────────────────────────────────────
+
+╔══════════════════════════════════════════════════════════╗
+║  Lesson 4 : Slow Joiner Syndrome                              ║
+╚══════════════════════════════════════════════════════════╝
+  zmq_connect() 是异步的。在连接建立前发送的消息会被静默丢弃。
+  这是 ZMQ pub/sub 最常见、最隐蔽的问题。
+
+  [1] 复现问题：connect() 后立即发送（无任何等待）
+      ✓ PASS  立即发送后收到 0 条消息（展示丢失）  (0/10 条收到)
+      → zmq_connect() 启动后台 TCP 握手后立即返回。
+        在握手完成（通常需要几毫秒~几十毫秒）之前，
+        PUB 找不到任何已就绪的订阅者，消息被静默丢弃。
+        这没有 errno，没有返回值报错——消息悄悄消失了。
+  [2] 方案一：sleep 等待（简单但不精确）
+      ✓ PASS  sleep 300ms 后发送，收到全部消息  (5/5)
+      → sleep 是最简单的解决方案，适合原型和测试。
+        生产代码不推荐：sleep 多久够？网络慢时不够，快时浪费。
+        这只是用「等足够久」规避问题，不是从根本上解决。
+  [3] 方案二：REQ/REP 握手同步（可靠）
+      ✓ PASS  握手同步后发送，收到全部消息  (5/5)
+      → 握手同步是最可靠的方案：
+          1. SUB 连接后通过 REQ 通知 PUB 自己已就绪
+          2. PUB 确认后才开始发布
+          3. 无论网络延迟多少，都不会丢消息
+        代价：增加了一次 REQ/REP 往返的启动延迟。
+  [4] 方案三：周期性重发最新状态（适合实时数据流）
+      ✓ PASS  晚加入的 SUB 在一个周期内得到最新状态  (STATE=42)
+      → 适合「最新状态」场景：价格、位置、配置等。
+        订阅者不需要接收历史消息，等一个周期即可同步。
+        缺点：如果事件很稀少，等待时间可能很长。
+
+  ★ connect() 异步，立即发送必丢消息；生产代码用握手同步；
+  状态类数据用周期重发规避慢加入问题。
+
+  ─────────────────────────────────────────────────────
+
+╔══════════════════════════════════════════════════════════╗
+║  Lesson 5 : Fan-out: One Publisher, Many Subscribers          ║
+╚══════════════════════════════════════════════════════════╝
+  一条消息被复制到所有匹配的订阅者。
+  PUB 不需要知道有多少 SUB；SUB 之间完全独立。
+
+  [1] 基础扇出：3 个 SUB 订阅相同主题，各自独立接收
+      ✓ PASS  3 个 SUB 各收到 1 份独立副本  (3/3)
+      → PUB 内部为每个已连接的 SUB 维护一个发送队列，
+        消息在 ZMQ 层被复制，应用层看到的是独立的接收。
+  [2] 各 SUB 订阅不同主题，PUB 精准路由
+      ✓ PASS  TRADE SUB 收到 2 条  (2条)
+      ✓ PASS  QUOTE SUB 收到 1 条  (1条)
+      ✓ PASS  全量  SUB 收到 4 条  (4条)
+      → PUB 在发送前查询订阅表，只把消息发给匹配的 SUB。
+        sub_all 收到所有 4 条，sub_trade 只收 TRAD 开头的 2 条。
+  [3] SUB 动态上线/下线，对其他 SUB 透明
+      ✓ PASS  第一轮：sub1 和 sub2 各收到  (sub1=1 sub2=1)
+      ✓ PASS  第二轮（sub2 已下线）：sub1 正常收到  (PUB 无报错)
+      → sub2 下线不影响 sub1，PUB 的 zmq_send() 不报错。
+        PUB 悄悄停止向已断开的 SUB 发送——这是「无需感知」设计。
+  [4] 并发扇出：多线程 SUB 并行接收，测量总体吞吐
+      ✓ PASS  4 个 SUB 各收到 2000 条  (total=8000/8000 time=101ms)
+      → PUB 发送 2000 条，广播给 4 个 SUB，
+        理论上每条消息被复制 4 份。
+        inproc 传输使用引用计数优化，避免真实内存拷贝。
+
+  ★ PUB 自动复制消息给所有匹配 SUB；SUB 上线/下线对其他 SUB 透明；
+  inproc 扇出几乎没有额外开销（引用计数，非深拷贝）。
+
+  ─────────────────────────────────────────────────────
+
+╔══════════════════════════════════════════════════════════╗
+║  Lesson 6 : Fan-in: Multiple Publishers, One Subscriber       ║
+╚══════════════════════════════════════════════════════════╝
+  一个 SUB 连接多个 PUB，消息从各源汇聚。
+  同一 PUB 内消息有序，跨 PUB 无全局顺序。
+
+  [1] 2 个 PUB → 1 个 SUB，SUB connect 两次
+      ✓ PASS  收到来自两个 PUB 的全部 3 条消息  (3 条)
+      收到的消息（可能交错）：
+        "SRC1-msg-1"
+        "SRC2-msg-1"
+        "SRC1-msg-2"
+      → 消息顺序取决于到达时间，不同 PUB 之间无全局顺序。
+        如果需要全局排序，需要在消息中嵌入时间戳或全局序列号。
+  [2] 订阅过滤对所有 PUB 源统一有效
+      ✓ PASS  只收到 2 条 TEMP 消息（来自两个不同 PUB）  (2 条)
+      → SUB 的一个订阅规则同时作用于所有 connect 的 PUB。
+        不需要为每个 PUB 设置单独的过滤器。
+  [3] 同一 PUB 发出的消息，到达 SUB 的顺序不变
+      ✓ PASS  SRC1 内部消息有序  (100 条)
+      ✓ PASS  SRC2 内部消息有序  (100 条)
+      → 每个 PUB→SUB 通道是独立的有序流。
+        两个源的消息到达顺序可能交错，但各源内部不乱序。
+        这类似于 TCP：同一连接内有序，不同连接之间无序。
+  [4] 动态扇入：新 PUB connect 到已运行的 SUB
+      ✗ FAIL  PUB1 消息到达 SUB
+      ✗ FAIL  运行中 PUB2 动态接入，消息也到达 SUB
+      → 反向模式（SUB bind，PUB connect）允许数据源动态加入，
+        无需重启 SUB，适合「日志聚合」「监控汇总」场景。
+
+  ★ SUB 多次 connect 即可实现扇入；
+  同源消息有序，跨源无全局顺序；
+  SUB bind 模式支持数据源动态加入。
+
+  ─────────────────────────────────────────────────────
+
+╔══════════════════════════════════════════════════════════╗
+║  Lesson 7 : High Water Mark (HWM) and Message Dropping        ║
+╚══════════════════════════════════════════════════════════╝
+  PUB 的 zmq_send() 永不阻塞——缓冲区满时静默丢弃消息。
+  HWM 控制缓冲区上限。ZMQ_LINGER 控制关闭时的等待行为。
+
+  [1] 查看 ZMQ_SNDHWM / ZMQ_RCVHWM 默认值
+      PUB ZMQ_SNDHWM = 1000
+      SUB ZMQ_RCVHWM = 1000
+      → 默认 1000 条。对于低频消息（< 1000 msg/s）通常够用。
+        高吞吐场景（>10万 msg/s）SUB 处理稍慢就会触发丢弃。
+  [2] 复现 HWM 丢弃：HWM=5，发 50 条，SUB 接收前先等待
+      ✓ PASS  HWM=5 时，50 条消息只收到少量  (发送 50 条，收到 10 条，丢弃 40 条)
+      → 丢弃是静默的——PUB 的 zmq_send() 返回成功（非 -1），
+        但消息已经被悄悄扔掉了。SUB 也不会收到任何通知。
+        这是 pub/sub 「尽力而为」语义的体现。
+  [3] 设置足够大的 HWM 防止丢弃
+      ✓ PASS  HWM 足够大时，500 条全部收到  (500/500)
+      → 实际工程中 HWM 的设置策略：
+          • 批处理场景：HWM = 预期批量大小 × 2
+          • 实时流场景：保持默认 1000，确保 SUB 处理速度 > PUB 速度
+          • 历史回放场景：考虑使用 DEALER/ROUTER 代替 PUB/SUB
+  [4] ZMQ_LINGER：zmq_close() 时如何处理未发完的消息
+      默认 ZMQ_LINGER = -1（-1 = 无限等待，直到消息全部发出）
+      ✓ PASS  成功将 LINGER 设为 0  (当前值 = 0)
+      → LINGER = -1（默认）：close() 会阻塞直到队列中所有消息发完。
+          如果对端已断开，这会永远等待——程序「卡死」。
+        LINGER = 0：close() 立即返回，未发消息全部丢弃。
+        LINGER = N（ms）：最多等 N 毫秒，超时后丢弃剩余消息。
+        
+        建议：在 zmq_close() 之前统一设置 LINGER = 0，
+        除非你明确需要确保「所有消息都已送达」（注意：pub/sub 无 ACK）。
+  [5] 实际场景：慢速 SUB 对发布者的影响
+      ✓ PASS  PUB 发送 100 条消息不被 SUB 阻塞  (发送耗时 20 us，收到 40 条)
+      → PUB 的发送速度完全取决于自身，不受 SUB 处理速度影响。
+        这是 pub/sub「推送」语义：发布者不等待消费者。
+        如果业务需要保证不丢消息，pub/sub 不是合适的模式。
+
+  ★ PUB 永不阻塞，HWM满时静默丢弃；默认HWM=1000；
+  设LINGER=0避免close()卡死；pub/sub天然有损，不能用于可靠传递。
+
+  ─────────────────────────────────────────────────────
+
+╔══════════════════════════════════════════════════════════╗
+║  Lesson 8 : Message Ordering                                  ║
+╚══════════════════════════════════════════════════════════╝
+  单一 PUB→SUB 连接内消息严格有序；
+  跨连接无全局顺序；多帧消息是原子投递的。
+
+  [1] 单一 PUB→SUB：消息按发送顺序到达
+      ✓ PASS  1000 条消息严格按顺序到达  (count=1000)
+      → ZMQ 使用底层 TCP 的有序传输保证消息顺序。
+        消息严格按 zmq_send() 调用顺序到达，不会重排。
+  [2] 多帧消息（SNDMORE）：多帧作为原子单元投递
+      ✓ PASS  收到完整的 3 帧消息  (3 帧)
+      帧 1: "HEAD"
+      帧 2: "meta:v1"
+      帧 3: "body:abc"
+      → 多帧消息的第一帧参与订阅过滤（需包含 topic 前缀）。
+        接收时通过 ZMQ_RCVMORE getsockopt 判断是否还有后续帧。
+        帧之间是原子的——不会被其他消息插入。
+  [3] 多帧消息的过滤：以第一帧的内容为准
+      ✓ PASS  只收到 ALOG 开头的那条消息（1条）  (1 条完整消息)
+      → 过滤基于消息第一帧的内容前缀。
+        BLOG 开头的多帧消息被整体过滤掉——不会只收到一半帧。
+  [4] 跨 PUB 无全局顺序：两个源的消息可能交错
+      收到 100 条，前20条来源：12121212121212121212...
+      → 两个源的消息交错排列，同源最长连续段 = 1 条。
+        这个顺序是不确定的——每次运行可能不同。
+        如需全局顺序，必须在消息层加时间戳并在应用层排序。
+
+  ★ 单连接内严格有序；多帧消息原子投递；
+  跨 PUB 无全局顺序，需要时在消息层加时间戳排序。
+
+  ─────────────────────────────────────────────────────
+
+╔══════════════════════════════════════════════════════════╗
+║  Lesson 9 : Performance: Throughput and Latency               ║
+╚══════════════════════════════════════════════════════════╝
+  测量 inproc 与 tcp loopback 的延迟和吞吐量差异。
+  了解哪些因素影响性能，以及如何优化。
+
+  [1] inproc 延迟：进程内，无网络栈开销
+      inproc (5000 msgs):
+        count    = 4959  dropped = 0
+        avg(us)  = 8.7
+        min(us)  = 1
+        max(us)  = 80
+      → inproc 不经过网络栈，消息在线程间通过内存队列传递。
+        平均延迟通常 < 10 us，包含了打印和调度开销。
+        实际 avg = 8 us
+  [2] TCP loopback 延迟：本机 TCP，经过完整网络栈
+      tcp loopback (2000 msgs):
+        count    = 2000  dropped = 0
+        avg(us)  = 273.6
+        min(us)  = 193
+        max(us)  = 387
+      → TCP loopback 要经过完整的网络栈（内核 TCP 协议栈），
+        通常比 inproc 慢 10~100 倍。
+        但对于大多数应用场景（< 10万 msg/s）完全够用。
+  [3] 吞吐量：批量发送 1 万条，测量总耗时
+      发送速率: 12500 K msg/s  (耗时 0 ms)
+      接收速率: 3 K msg/s  (收到 10000/10000 条)
+      → 发送速率 >> 接收速率 是正常的：PUB 只是把消息塞进队列，
+        真正的 I/O 由后台线程完成。接收速率更接近实际网络/队列吞吐。
+  [4] 消息大小的影响：小消息高 msg/s，大消息高 bytes/s
+      20    bytes/msg: 7899    K msg/s  = 158.0 MB/s
+      256   bytes/msg: 3086    K msg/s  = 790.1 MB/s
+      4096  bytes/msg: 555     K msg/s  = 2273.0 MB/s
+      → 小消息（< 256B）受到每条消息固定开销的限制（msg/s 高，MB/s 低）。
+        大消息（4KB+）受带宽限制（MB/s 趋于稳定，msg/s 下降）。
+        实际优化：批量合并小消息，或用多帧消息减少调用次数。
+  [5] I/O 线程数：高 TCP 吞吐场景可增加到 2~4
+      当前 I/O 线程数 = 1
+      → 默认 1 个 I/O 线程对于大多数应用足够。
+        当 TCP 吞吐达到瓶颈（通常 > 100 万 msg/s）时，
+        可以在 zmq_ctx_new() 之后立即调用：
+          zmq_ctx_set(ctx, ZMQ_IO_THREADS, 4);
+        注意：必须在创建任何 socket 之前设置。
+
+  ★ inproc < 10us；tcp loopback ~10~100us；
+  吞吐受消息大小和 HWM 影响；多 I/O 线程用于高吞吐 TCP。
+
+  ─────────────────────────────────────────────────────
+
+╔══════════════════════════════════════════════════════════╗
+║  Lesson 10: Clean Shutdown                                    ║
+╚══════════════════════════════════════════════════════════╝
+  关闭顺序错误会导致 ctx_destroy() 永久阻塞。
+  有阻塞线程时必须先 ctx_shutdown()，再 ctx_term()。
+
+  [1] 正确的简单关闭：先关所有 socket，再销毁 ctx
+      ✓ PASS  简单关闭正确完成（无阻塞）
+      → zmq_ctx_destroy() 在所有 socket 都已关闭时立即返回。
+        如果还有未关闭的 socket，它会一直等待——程序「卡死」。
+  [2] 演示错误：ctx_destroy() 时仍有未关闭的 socket（带超时检测）
+      ✓ PASS  未关 socket 时 ctx_destroy() 确实阻塞了  (阻塞 200ms 后手动关闭 socket 才解除)
+      → 这就是程序「卡死」的常见原因：
+          • 某个 socket 忘记 close
+          • 某个线程拿着 socket 在 recv() 上阻塞，没有处理退出信号
+          • 异常路径（catch 块）里没有 close
+        解决方案：用 ctx_shutdown() 中断阻塞，再 ctx_term()。
+  [3] 有阻塞线程的正确关闭：ctx_shutdown() → close() → ctx_term()
+      ✓ PASS  阻塞中的 recv() 收到 ETERM  (errno=156384765 (Context was terminated))
+      ✓ PASS  关闭顺序正确，ctx_term() 正常返回
+      → zmq_ctx_shutdown() 是「通知所有阻塞操作退出」的信号枪。
+        线程收到 ETERM 后必须：
+          1. 清理业务状态
+          2. 调用 zmq_close(socket)
+          3. 退出线程
+        只有这样，zmq_ctx_term() 才能正常返回。
+  [4] ctx_shutdown() 中断同一 ctx 的所有 socket 操作
+      ✓ PASS  2 个阻塞的 SUB 都收到了 ETERM  (2/2)
+      → zmq_ctx_shutdown() 广播 ETERM 到同一 ctx 下的所有阻塞操作，
+        无论这些 socket 连到哪个端点。一次调用，全部中断。
+
+  ★ 无阻塞时：close所有socket → ctx_destroy；
+  有阻塞线程：ctx_shutdown → 等各线程close → ctx_term；
+  线程收到ETERM必须立即close socket。
+
+  ─────────────────────────────────────────────────────
+
+╔══════════════════════════════════════════════════════════╗
+║  Lesson 11: Error Handling                                    ║
+╚══════════════════════════════════════════════════════════╝
+  ZMQ 函数失败返回 -1，用 zmq_errno() 获取错误码。
+  了解常见错误码是快速定位问题的关键。
+
+  [1] EAGAIN：非阻塞 recv 没有消息可读
+      ✓ PASS  非阻塞 recv 无消息时返回 EAGAIN  (rc=-1 errno=11 (Resource temporarily unavailable))
+      ✓ PASS  RCVTIMEO 超时也返回 EAGAIN  (rc=-1 errno=11))
+      → EAGAIN 意味着「现在没有，稍后重试」。
+        正确的处理：
+          if (zmq_recv(..., ZMQ_DONTWAIT) < 0) {
+              if (zmq_errno() == EAGAIN) { /* 继续下一次循环 */ }
+              else { /* 真正的错误 */ }
+          }
+  [2] EADDRINUSE：两个 socket 绑定同一地址
+      ✓ PASS  第一个 bind 成功
+      ✓ PASS  第二个 bind 同一端口失败，返回 EADDRINUSE  (errno=100 (Address in use))
+      → EADDRINUSE 的常见原因：
+          1. 上一次运行的进程没有完全退出（TIME_WAIT 状态）
+          2. 多个线程/进程同时绑定同一端口
+        处理方式：换用其他端口，或使用 SO_REUSEADDR（ZMQ 默认开启）。
+  [3] ENOTSUP：对 PUB socket 调用 recv，对 SUB socket 调用 send
+      ✓ PASS  PUB 调用 recv 返回 ENOTSUP  (Not supported)
+      ✓ PASS  SUB 调用 send 返回 ENOTSUP  (Not supported)
+      → ENOTSUP 是 ZMQ 的类型系统在运行时的体现。
+        每种 socket 类型都有严格的操作约束，违反即报错。
+  [4] EINVAL：无效的 endpoint 格式，或错误的 setsockopt 参数
+      ✓ PASS  无效 endpoint 返回 EINVAL  (errno=22 (Invalid argument))
+      setsockopt(-999 HWM): rc=-1 errno=22 (Invalid argument)
+  [5] ETERM：ctx_shutdown() 后所有阻塞操作立即返回此错误
+      ✓ PASS  阻塞的 recv() 在 ctx_shutdown() 后返回 ETERM  (errno=156384765 (Context was terminated))
+      → ETERM 是「有序关闭」的信号。
+        收到 ETERM 的线程应该：
+          1. 停止发送/接收
+          2. zmq_close(socket)
+          3. 退出线程
+        不应该：忽略 ETERM 继续操作同一个 socket（会 crash）。
+  [6] zmq_strerror()：将错误码转为可读字符串
+      EAGAIN       (11  ) Resource temporarily unavailable
+      ETERM        (156384765) Context was terminated
+      EADDRINUSE   (100 ) Address in use
+      ENOTSUP      (129 ) Not supported
+      EINVAL       (22  ) Invalid argument
+      → 建议的错误处理模板：
+          int rc = zmq_xxx(...);
+          if (rc < 0) {
+              int e = zmq_errno();
+              if (e == ETERM) { /* 退出 */ }
+              else if (e == EAGAIN) { /* 重试 */ }
+              else {
+                  fprintf(stderr, "zmq error: %s\n", zmq_strerror(e));
+                  // 处理或 abort
+              }
+          }
+
+  ★ 返回-1→zmq_errno()→zmq_strerror()；
+  EAGAIN=无数据；ETERM=ctx关闭；EADDRINUSE=端口冲突；ENOTSUP=类型违规。
+
+  ─────────────────────────────────────────────────────
+
+╔══════════════════════════════════════════════════════════╗
+║  全部课题完成。                                           ║
+║  下一步：用 publisher.exe / subscriber.exe 做跨进程实验。 ║
+╚══════════════════════════════════════════════════════════╝
+
